@@ -382,51 +382,112 @@ pub(crate) struct ExternalDrag {
     icon: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)>,
 }
 
-/// Signed distance to a rounded square, negative inside. Used to get an edge
-/// that is not a staircase without pulling in a rasterizer.
-fn rounded_square(x: f32, y: f32, size: f32, radius: f32) -> f32 {
-    let half = size / 2.0;
-    let px = (x - half).abs() - (half - radius);
-    let py = (y - half).abs() - (half - radius);
-    let corner = (px.max(0.0).powi(2) + py.max(0.0).powi(2)).sqrt();
-    corner + px.max(py).min(0.0) - radius
+/// XML-escape a name that came off the filesystem. Without this a file called
+/// `A&B.txt` makes the whole document unparseable and the drag loses its icon.
+fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// What the chip says: one file is named, several are counted.
+fn drag_label(paths: &FileDragPaths) -> String {
+    let entries = paths.entries();
+    if entries.len() != 1 {
+        return format!("{} items", entries.len());
+    }
+    let name = entries[0]
+        .0
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Truncated by characters, not bytes: slicing a multi-byte name mid-scalar
+    // panics, and names are not required to be ASCII.
+    if name.chars().count() > 28 {
+        let kept: String = name.chars().take(27).collect();
+        format!("{kept}\u{2026}")
+    } else {
+        name
+    }
 }
 
 /// The surface the compositor hangs under the cursor for the length of a drag.
 ///
 /// Wayland gives `start_drag` an icon argument and gpui has always passed
 /// `None`, which is why a drag out of the window has been invisible the moment
-/// it crossed the edge. Nothing here is new machinery: `wl_shm_pool` and
-/// `wl_buffer` are already delegated below, and `Dispatch<wl_surface, ()>`
-/// already exists for the cursor.
-fn dnd_icon(globals: &Globals) -> Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)> {
-    const SIZE: i32 = 72;
-    const STRIDE: i32 = SIZE * 4;
+/// it crossed the edge.
+///
+/// The picture is composed as SVG and handed to the renderer gpui already has.
+/// That is what makes a *label* affordable: `SvgRenderer` loads system fonts,
+/// so `<text>` rasterizes without any font machinery here. Its output is BGRA
+/// with the colour already premultiplied, which is byte-for-byte what
+/// `Argb8888` means on a little-endian machine, so the pixels are copied and
+/// not converted.
+fn dnd_icon(
+    globals: &Globals,
+    paths: &FileDragPaths,
+) -> Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)> {
+    const HEIGHT: f32 = 40.0;
+    const PAD: f32 = 12.0;
+    const GLYPH: f32 = 18.0;
+    const GAP: f32 = 9.0;
+    const FONT: f32 = 13.5;
+    /// Zero for square corners.
+    const RADIUS: f32 = 0.0;
 
-    let mut pixels = Vec::with_capacity((STRIDE * SIZE) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let d = rounded_square(x as f32 + 0.5, y as f32 + 0.5, SIZE as f32, 14.0);
-            // One sample of coverage per pixel, which is enough at this size.
-            let cover = (0.5 - d).clamp(0.0, 1.0);
-            // A ring just inside the edge, so the chip reads against both a
-            // light and a dark window underneath it.
-            let edge = (1.0 - (d + 1.5).abs()).clamp(0.0, 1.0);
-            let (r, g, b) = (
-                40.0 + edge * 150.0,
-                42.0 + edge * 155.0,
-                54.0 + edge * 165.0,
-            );
-            let a = cover * 0.94;
-            // Argb8888 is a native-endian u32, and the compositor expects the
-            // colour premultiplied by the alpha it is stored with.
-            let pixel = ((a * 255.0) as u32) << 24
-                | ((r * a) as u32) << 16
-                | ((g * a) as u32) << 8
-                | ((b * a) as u32);
-            pixels.extend_from_slice(&pixel.to_ne_bytes());
-        }
-    }
+    let label = drag_label(paths);
+    let entries = paths.entries();
+    // A folder glyph only when a lone directory is being dragged; a mixed or
+    // multiple selection gets the neutral one.
+    let is_dir = entries.len() == 1 && entries[0].1;
+    let glyph = if is_dir {
+        "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+    } else {
+        "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6"
+    };
+
+    // No text measurement is available here, so the width is estimated from the
+    // character count and the box is allowed to run wide. Too wide merely looks
+    // roomy; too narrow would clip the name.
+    let text_width = label.chars().count() as f32 * FONT * 0.58;
+    let width = PAD + GLYPH + GAP + text_width + PAD;
+    let text_x = PAD + GLYPH + GAP;
+    let glyph_scale = GLYPH / 24.0;
+    let glyph_y = (HEIGHT - GLYPH) / 2.0;
+
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{HEIGHT}" viewBox="0 0 {width} {HEIGHT}">
+  <rect x="0.75" y="0.75" width="{inner_w}" height="{inner_h}" rx="{RADIUS}"
+        fill="#23252F" fill-opacity="0.94" stroke="#B4BEDB" stroke-opacity="0.85" stroke-width="1.5"/>
+  <g transform="translate({PAD} {glyph_y}) scale({glyph_scale})"
+     fill="none" stroke="#B4BEDB" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="{glyph}"/>
+  </g>
+  <text x="{text_x}" y="{baseline}" font-family="Inter, DejaVu Sans, Liberation Sans, sans-serif"
+        font-size="{FONT}" fill="#E6E9F2">{label}</text>
+</svg>"##,
+        inner_w = width - 1.5,
+        inner_h = HEIGHT - 1.5,
+        baseline = HEIGHT / 2.0 + FONT * 0.36,
+        label = escape_xml(&label),
+    );
+
+    let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(()));
+    let image = renderer.render_single_frame(svg.as_bytes(), 1.0).log_err()?;
+    let pixels = image.as_bytes(0)?;
+    let size = image.size(0);
+    let (w, h) = (size.width.0, size.height.0);
+    let stride = w * 4;
 
     // Unlinked the instant it exists: the fd keeps the pages alive, so a crash
     // mid-drag leaves nothing behind in /dev/shm.
@@ -439,15 +500,16 @@ fn dnd_icon(globals: &Globals) -> Option<(wl_surface::WlSurface, wl_buffer::WlBu
         .open(&path)
         .log_err()?;
     let _ = std::fs::remove_file(&path);
-    file.write_all(&pixels).log_err()?;
+    file.write_all(pixels).log_err()?;
 
-    let pool = globals
-        .shm
-        .create_pool(file.as_fd(), STRIDE * SIZE, &globals.qh, ());
-    let buffer = pool.create_buffer(0, SIZE, SIZE, STRIDE, wl_shm::Format::Argb8888, &globals.qh, ());
+    let pool = globals.shm.create_pool(file.as_fd(), stride * h, &globals.qh, ());
+    let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &globals.qh, ());
     pool.destroy();
 
     let surface = globals.compositor.create_surface(&globals.qh, ());
+    // Rendered at SMOOTH_SVG_SCALE_FACTOR, so tell the compositor the buffer is
+    // 2x or the chip arrives at twice its intended size.
+    surface.set_buffer_scale(gpui::SMOOTH_SVG_SCALE_FACTOR as i32);
     Some((surface, buffer))
 }
 
@@ -544,7 +606,7 @@ impl WaylandClientStatePtr {
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         source.set_actions(DndAction::Copy | DndAction::Move);
-        let icon = dnd_icon(&state.globals);
+        let icon = dnd_icon(&state.globals, paths);
         data_device.start_drag(
             Some(&source),
             surface,
