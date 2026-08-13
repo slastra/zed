@@ -1,7 +1,8 @@
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,
-    os::fd::{AsRawFd, BorrowedFd},
+    io::Write as _,
+    os::fd::{AsFd as _, AsRawFd, BorrowedFd},
     path::PathBuf,
     rc::{Rc, Weak},
     time::{Duration, Instant},
@@ -375,6 +376,79 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    /// Held for the life of the drag. The compositor reads this surface every
+    /// frame it draws the cursor, so dropping it early makes the icon vanish
+    /// halfway through the gesture rather than at the end.
+    icon: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)>,
+}
+
+/// Signed distance to a rounded square, negative inside. Used to get an edge
+/// that is not a staircase without pulling in a rasterizer.
+fn rounded_square(x: f32, y: f32, size: f32, radius: f32) -> f32 {
+    let half = size / 2.0;
+    let px = (x - half).abs() - (half - radius);
+    let py = (y - half).abs() - (half - radius);
+    let corner = (px.max(0.0).powi(2) + py.max(0.0).powi(2)).sqrt();
+    corner + px.max(py).min(0.0) - radius
+}
+
+/// The surface the compositor hangs under the cursor for the length of a drag.
+///
+/// Wayland gives `start_drag` an icon argument and gpui has always passed
+/// `None`, which is why a drag out of the window has been invisible the moment
+/// it crossed the edge. Nothing here is new machinery: `wl_shm_pool` and
+/// `wl_buffer` are already delegated below, and `Dispatch<wl_surface, ()>`
+/// already exists for the cursor.
+fn dnd_icon(globals: &Globals) -> Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)> {
+    const SIZE: i32 = 72;
+    const STRIDE: i32 = SIZE * 4;
+
+    let mut pixels = Vec::with_capacity((STRIDE * SIZE) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let d = rounded_square(x as f32 + 0.5, y as f32 + 0.5, SIZE as f32, 14.0);
+            // One sample of coverage per pixel, which is enough at this size.
+            let cover = (0.5 - d).clamp(0.0, 1.0);
+            // A ring just inside the edge, so the chip reads against both a
+            // light and a dark window underneath it.
+            let edge = (1.0 - (d + 1.5).abs()).clamp(0.0, 1.0);
+            let (r, g, b) = (
+                40.0 + edge * 150.0,
+                42.0 + edge * 155.0,
+                54.0 + edge * 165.0,
+            );
+            let a = cover * 0.94;
+            // Argb8888 is a native-endian u32, and the compositor expects the
+            // colour premultiplied by the alpha it is stored with.
+            let pixel = ((a * 255.0) as u32) << 24
+                | ((r * a) as u32) << 16
+                | ((g * a) as u32) << 8
+                | ((b * a) as u32);
+            pixels.extend_from_slice(&pixel.to_ne_bytes());
+        }
+    }
+
+    // Unlinked the instant it exists: the fd keeps the pages alive, so a crash
+    // mid-drag leaves nothing behind in /dev/shm.
+    let path = format!("/dev/shm/gpui-dnd-{}", std::process::id());
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .log_err()?;
+    let _ = std::fs::remove_file(&path);
+    file.write_all(&pixels).log_err()?;
+
+    let pool = globals
+        .shm
+        .create_pool(file.as_fd(), STRIDE * SIZE, &globals.qh, ());
+    let buffer = pool.create_buffer(0, SIZE, SIZE, STRIDE, wl_shm::Format::Argb8888, &globals.qh, ());
+    pool.destroy();
+
+    let surface = globals.compositor.create_surface(&globals.qh, ());
+    Some((surface, buffer))
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -470,12 +544,27 @@ impl WaylandClientStatePtr {
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         source.set_actions(DndAction::Copy | DndAction::Move);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = dnd_icon(&state.globals);
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            icon.as_ref().map(|(surface, _)| surface),
+            serial.as_raw(),
+        );
+
+        // Only now does the surface have the dnd_icon role, and only a commit
+        // made after that maps it.
+        if let Some((surface, buffer)) = icon.as_ref() {
+            surface.attach(Some(buffer), 0, 0);
+            surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            surface.commit();
+        }
 
         state.external_drag = Some(ExternalDrag {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            icon,
         });
         true
     }
@@ -2715,6 +2804,10 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                     return;
                 };
                 external_drag.source.destroy();
+                if let Some((surface, buffer)) = external_drag.icon {
+                    surface.destroy();
+                    buffer.destroy();
+                }
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Ended);
                 drop(state);
